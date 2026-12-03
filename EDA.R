@@ -138,3 +138,114 @@ model_data_encoded <- bind_cols(
 view(model_data_encoded)
 
 
+# visualizations
+# choose just the patients in model data
+cohort_data <- model_data |> filter(in_status_model == 1)
+
+# 1. metastasis rate across tumors
+cohort_data |> group_by(tumor_type) |>
+  summarise(avg = mean(any_dist_met), n = n()) |>
+  ggplot(aes(x= reorder(tumor_type, avg), y=avg)) +
+  geom_col() + 
+  coord_flip() + 
+  labs(x="Tumor Type", y="Metastasis Rate", title="Proportion of Metastasis Across Tumor Types")
+
+# 2. metastasis rate across organs
+cohort_data |>
+  select(all_of(site_cols)) |>
+  summarise(across(everything(), ~ mean(.x, na.rm = TRUE))) |>
+  pivot_longer(everything(), names_to = "organ", values_to = "prop") |>
+  mutate(organ_clean = organ |>
+           str_remove("met_") |>
+           str_replace_all("_", " ")) |>
+  ggplot(aes(x= reorder(organ_clean, prop), y = prop)) +
+  geom_col() + 
+  coord_flip() +
+  labs(x="Organ", y="Metastasis Rate", title="Proportion of Metastasis Across Organ Types")
+
+# 3. continuous predictor variables vs metastatic burden/# of metastatic sites
+cont_vars <- c("age", "tmb_log", "fga", "purity")
+
+pred_labels_cont <- c(age= "Age at Sequencing", tmb_log = "Log TMB", fga = "Fraction Genome Altered",
+                      purity = "Tumor Purity")
+
+cohort_data |>
+  mutate(burden_group = factor(
+    case_when(met_burden == 0 ~ "0",
+              met_burden == 1 ~ "1",
+              met_burden == 2 ~ "2",
+              met_burden == 3 ~ "3",
+              met_burden == 4 ~ "4",
+              met_burden >= 5 ~ "5+"))) |>
+  select(burden_group, all_of(cont_vars)) |>
+  pivot_longer(all_of(cont_vars), names_to = "predictor", values_to = "value") |>
+  filter(!is.na(value)) |>
+  ggplot(aes(burden_group, value, fill = burden_group)) +
+  geom_boxplot() +
+  facet_wrap(~ predictor, scales = "free_y", nrow = 1, labeller = labeller(predictor = pred_labels_cont)) +
+  theme(legend.position = "none") +
+  labs(x = "Number of metastatic sites", y = "Predictor Variable Values", title="Predictor Variables Versus Metastatic Burden")
+
+# 4. continuous predictor variables vs metastatic status
+cohort_data |>
+  select(any_dist_met, all_of(cont_vars)) |>
+  pivot_longer(all_of(cont_vars), names_to = "predictor", values_to = "value") |>
+  filter(!is.na(value)) |>
+  mutate(any_dist_met = factor(any_dist_met, levels = c(0, 1), labels = c("No", "Yes"))) |>
+  ggplot(aes(any_dist_met, value, fill = any_dist_met)) +
+  geom_boxplot() +
+  facet_wrap(~ predictor, scales = "free_y", nrow = 1, labeller = labeller(predictor = pred_labels_cont)) +
+  theme(legend.position = "none") +
+  labs(x = "Is there metastasis?", y = "Predictor Variable Values", title="Predictor Variables Versus Metastatic Status")
+
+# 5. categorical predictor variables vs metastatic burden -> proportion of patients per category
+cat_vars <- c("race", "panel", "msi_status", "male")
+
+pred_labels_cat <- c(race= "Race", panel = "Panel", msi_status = "Metastatic Status", male = "Sex")
+
+plot_data <- cohort_data |>
+  mutate(burden_group = factor(
+    case_when(met_burden == 0 ~ "0",
+              met_burden == 1 ~ "1",
+              met_burden == 2 ~ "2",
+              met_burden == 3 ~ "3",
+              met_burden == 4 ~ "4",
+              met_burden >= 5 ~ "5+"))) |>
+  select(burden_group, all_of(cat_vars)) |>
+  mutate(male = case_when(
+    male == 0 ~ "Female",
+    male == 1 ~ "Male"
+  )) |>
+  mutate(across(all_of(cat_vars))) |>
+  pivot_longer(all_of(cat_vars), names_to = "predictor", values_to = "level") |>
+  count(predictor, level, burden_group) |>
+  group_by(predictor, level) |>
+  mutate(prop = n / sum(n)) |>
+  ungroup()
+
+ggplot(plot_data, aes(level, prop, fill = burden_group)) +
+  geom_col() +
+  facet_wrap(~ predictor, scales = "free_x", nrow=1, labeller=labeller(predictor=pred_labels_cat)) +
+  labs(x = "Predictor Variable Values", y = "Proportion of patients", 
+       title = "Proportion of patients vs Metastatic Burden", fill = "Number of Metastatic sites") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 6. categorical predictor variables vs metastatic status 
+plot_data <- cohort_data |>
+  select(any_dist_met, all_of(cat_vars)) |>
+  mutate(male = case_when(
+    male == 0 ~ "Female",
+    male == 1 ~ "Male"
+  )) |>
+  pivot_longer(all_of(cat_vars), names_to = "predictor", values_to = "level") |>
+  group_by(predictor, level) |>
+  summarise(prop = mean(any_dist_met)) |>
+  ungroup()
+
+ggplot(plot_data, aes(level, prop)) +
+  geom_col() +
+  facet_wrap(~ predictor, scales = "free_x", nrow = 1,
+             labeller = labeller(predictor = pred_labels_cat)) +
+  labs(x = "Predictor Variable Values", y = "Proportion with metastasis",
+       title = "Proportion of patients per Metastatic Status") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
