@@ -1,15 +1,33 @@
-library(car)
-library(MASS)
-library(tidyverse)
+library(tidyverse)   # includes dplyr, so library(dplyr) is not needed
 
 
-min_patients <- 300   # tumour types with fewer patients are left out 
+# ---- Settings (change here, not further down) ----
+min_patients      <- 300   # tumour types with fewer patients are left out
+min_followup_mo   <- 12    # status model: alive patients need at least this much follow-up
+at_seq_window_mo  <- 1     # first metastasis within this many months of sequencing = "already present"
+test_share        <- 0.20  # share of patients held out as the final test set
+split_seed        <- 2026  # fixed seed so the split is the same for every team member
+
+
+# Dataset path
+data_path <- "/Users/sohamdunbray/Documents/Northeastern/Essentials of Data Science/Project/files/msk_met_2021_clinical_data.tsv"
+
 dir.create("model_data", showWarnings = FALSE)
 
-
-
-raw <- read_tsv("msk_met_2021_clinical_data.tsv", guess_max = 30000, show_col_types = FALSE)
+raw <- read_tsv(data_path, guess_max = 30000, show_col_types = FALSE)
 message("Loaded ", nrow(raw), " patients x ", ncol(raw), " columns")   # 25,775 x 55
+
+# x 12) can only be 0, +/-12, +/-24 ... months, and the 1-month "at sequencing"
+# window cannot work at that resolution. Plot 21 shows the result visually.
+whole_seq <- mean(raw$`Age at Sequencing`    %% 1 == 0, na.rm = TRUE)
+whole_met <- mean(raw$`Age at First Mets Dx` %% 1 == 0, na.rm = TRUE)
+message("Ages stored as whole years: sequencing ", round(100 * whole_seq, 1),
+        "%, first metastasis ", round(100 * whole_met, 1), "%")
+if (whole_seq > 0.9 || whole_met > 0.9) {
+  warning("Ages look like whole years: met_time_mo moves in 12-month steps, so ",
+          "'At sequencing' really means 'same year of age'. Mention this limitation ",
+          "in the report and check plot 21.")
+}
 
 
 # 21 metastatic-site columns: "Distant Mets: CNS/Brain" (Yes/No) -> met_cns_brain (1/0)
@@ -68,7 +86,7 @@ big_types <- clean %>% filter(!is.na(os_months)) %>% count(tumor_type) %>%
 clean <- clean %>% filter(!is.na(os_months), tumor_type %in% big_types)
 
 
-# Categories become factors; the FIRST level is the reference the modelcompares against (most common type, White, IMPACT468, MSS).
+# Categories become factors; the FIRST level is the reference the model compares against (most common type, White, IMPACT468, MSS).
 # TMB is extremely skewed (median ~4, max ~400), so it is log2(TMB + 1).
 # Yes/no variables become 0/1 (male, metastatic specimen).
 # Missing age (~0.6%) and purity (~1.7%) are FLAGGED here but not filled in. Fill them inside the model using training data only (e.g. median), so the test set never influences the training data.
@@ -87,13 +105,27 @@ model_data <- clean %>%
 
     # Which analysis each patient belongs to (1 = included)
     in_primary      = as.integer(sample_type == "Primary"),   # status models: tissue cannot encode the outcome
-    in_status_model = as.integer(in_primary == 1 & (os_months >= 12 | os_event == 1)),
+    in_status_model = as.integer(in_primary == 1 & (os_months >= min_followup_mo | os_event == 1)),
     met_status_at_seq = case_when(
-      any_dist_met == 0  ~ "Never",
-      is.na(met_time_mo) ~ "Timing unknown",
-      met_time_mo <= 1   ~ "At sequencing",        # within 1 month = already present
-      TRUE               ~ "After sequencing"),
+      any_dist_met == 0                ~ "Never",
+      is.na(met_time_mo)               ~ "Timing unknown",
+      met_time_mo <= at_seq_window_mo  ~ "At sequencing",        # already present
+      TRUE                             ~ "After sequencing"),
     in_prospective  = as.integer(in_primary == 1 & met_status_at_seq %in% c("Never", "After sequencing")),
+
+    
+    
+    # Organ models fitted here answer "where does it go?", separately from "does it spread?".
+    in_tropism = as.integer(in_status_model == 1 & any_dist_met == 1),
+
+
+    # organ flags and met_burden include metastases found later (future information).
+    # Never use baseline_met as a predictor for metastasis outcomes (it implies any_dist_met = 1).
+    baseline_met = case_when(
+      sample_metastatic == 1                                ~ 1L,   # sequenced sample is a metastasis
+      met_status_at_seq == "At sequencing"                  ~ 1L,
+      met_status_at_seq %in% c("Never", "After sequencing") ~ 0L,
+      TRUE                                                  ~ NA_integer_),   # primary, timing unknown
 
     # Outcome for predicting FUTURE metastasis (prospective cohort only):
     # time from sequencing; event 1 = metastasis, 2 = death first, 0 = censored
@@ -108,14 +140,41 @@ model_data <- clean %>%
   )
 
 
-predictors <- c("tumor_type", "age", "age_missing", "male", "race", "panel",
-                "sample_metastatic", "tmb_log", "fga", "msi_status", "purity", "purity_missing")
+
+pred_clinical  <- c("tumor_type", "age", "age_missing", "male", "race")
+pred_genomic   <- c("tmb_log", "fga", "msi_status")           # gene-level features get added here later
+pred_technical <- c("panel", "purity", "purity_missing")      # adjustment only: panel tracks sequencing era
+                                                              # (= follow-up length), purity affects FGA/TMB
+surv_only      <- c("sample_metastatic", "baseline_met")      # survival only: both encode metastasis status
+
+predictors_met  <- c(pred_clinical, pred_genomic, pred_technical)   # metastasis targets
+predictors_surv <- c(predictors_met, surv_only)                     # survival target
+
+organ_targets <- setdiff(site_cols, "met_unspecified")   # "Unspecified" is not an organ
+timing        <- c("met_time_mo", "met_status_at_seq")   # NEW: kept for checks / time-varying survival models
+
 outcomes   <- c("any_dist_met", "met_burden", site_cols,   # metastatic status / organs
                 "os_months", "os_event",                   # survival
                 "ttm_months", "ttm_event")                 # future metastasis
-cohorts    <- c("in_primary", "in_status_model", "in_prospective")
+cohorts    <- c("in_primary", "in_status_model", "in_prospective", "in_tropism", "in_train")
 
-model_data <- model_data %>% select(patient_id, all_of(predictors), all_of(outcomes), all_of(cohorts))
+# Stratified so every tumour type, sample type and outcome is split 80/20.
+# Rule: any plot or test that relates a predictor to an outcome uses in_train == 1 only;
+# the test set is touched once, to score the final models.
+set.seed(split_seed)
+model_data <- model_data %>%
+  group_by(tumor_type, sample_metastatic, any_dist_met, os_event) %>%
+  mutate(in_train = as.integer(!row_number() %in% sample(n(), round(test_share * n())))) %>%
+  ungroup()
+
+model_data <- model_data %>%
+  select(patient_id, all_of(predictors_surv), all_of(timing), all_of(outcomes), all_of(cohorts))
+
+message("Cohorts: all = ", nrow(model_data),
+        " | status = ",      sum(model_data$in_status_model),
+        " | tropism = ",     sum(model_data$in_tropism),
+        " | prospective = ", sum(model_data$in_prospective),
+        " | train = ",       sum(model_data$in_train))
 
 # One-hot version: one 0/1 column per non-reference category level.
 one_hot <- function(x, prefix) {
@@ -125,7 +184,7 @@ one_hot <- function(x, prefix) {
   out
 }
 model_data_encoded <- bind_cols(
-  model_data %>% select(patient_id, age, age_missing, male, sample_metastatic,
+  model_data %>% select(patient_id, age, age_missing, male, sample_metastatic, baseline_met,
                         tmb_log, fga, purity, purity_missing),
   one_hot(model_data$tumor_type, "type"),
   one_hot(model_data$race, "race"),
@@ -135,117 +194,5 @@ model_data_encoded <- bind_cols(
 )
 
 
-view(model_data_encoded)
 
 
-# visualizations
-# choose just the patients in model data
-cohort_data <- model_data |> filter(in_status_model == 1)
-
-# 1. metastasis rate across tumors
-cohort_data |> group_by(tumor_type) |>
-  summarise(avg = mean(any_dist_met), n = n()) |>
-  ggplot(aes(x= reorder(tumor_type, avg), y=avg)) +
-  geom_col() + 
-  coord_flip() + 
-  labs(x="Tumor Type", y="Metastasis Rate", title="Proportion of Metastasis Across Tumor Types")
-
-# 2. metastasis rate across organs
-cohort_data |>
-  select(all_of(site_cols)) |>
-  summarise(across(everything(), ~ mean(.x, na.rm = TRUE))) |>
-  pivot_longer(everything(), names_to = "organ", values_to = "prop") |>
-  mutate(organ_clean = organ |>
-           str_remove("met_") |>
-           str_replace_all("_", " ")) |>
-  ggplot(aes(x= reorder(organ_clean, prop), y = prop)) +
-  geom_col() + 
-  coord_flip() +
-  labs(x="Organ", y="Metastasis Rate", title="Proportion of Metastasis Across Organ Types")
-
-# 3. continuous predictor variables vs metastatic burden/# of metastatic sites
-cont_vars <- c("age", "tmb_log", "fga", "purity")
-
-pred_labels_cont <- c(age= "Age at Sequencing", tmb_log = "Log TMB", fga = "Fraction Genome Altered",
-                      purity = "Tumor Purity")
-
-cohort_data |>
-  mutate(burden_group = factor(
-    case_when(met_burden == 0 ~ "0",
-              met_burden == 1 ~ "1",
-              met_burden == 2 ~ "2",
-              met_burden == 3 ~ "3",
-              met_burden == 4 ~ "4",
-              met_burden >= 5 ~ "5+"))) |>
-  select(burden_group, all_of(cont_vars)) |>
-  pivot_longer(all_of(cont_vars), names_to = "predictor", values_to = "value") |>
-  filter(!is.na(value)) |>
-  ggplot(aes(burden_group, value, fill = burden_group)) +
-  geom_boxplot() +
-  facet_wrap(~ predictor, scales = "free_y", nrow = 1, labeller = labeller(predictor = pred_labels_cont)) +
-  theme(legend.position = "none") +
-  labs(x = "Number of metastatic sites", y = "Predictor Variable Values", title="Predictor Variables Versus Metastatic Burden")
-
-# 4. continuous predictor variables vs metastatic status
-cohort_data |>
-  select(any_dist_met, all_of(cont_vars)) |>
-  pivot_longer(all_of(cont_vars), names_to = "predictor", values_to = "value") |>
-  filter(!is.na(value)) |>
-  mutate(any_dist_met = factor(any_dist_met, levels = c(0, 1), labels = c("No", "Yes"))) |>
-  ggplot(aes(any_dist_met, value, fill = any_dist_met)) +
-  geom_boxplot() +
-  facet_wrap(~ predictor, scales = "free_y", nrow = 1, labeller = labeller(predictor = pred_labels_cont)) +
-  theme(legend.position = "none") +
-  labs(x = "Is there metastasis?", y = "Predictor Variable Values", title="Predictor Variables Versus Metastatic Status")
-
-# 5. categorical predictor variables vs metastatic burden -> proportion of patients per category
-cat_vars <- c("race", "panel", "msi_status", "male")
-
-pred_labels_cat <- c(race= "Race", panel = "Panel", msi_status = "Metastatic Status", male = "Sex")
-
-plot_data <- cohort_data |>
-  mutate(burden_group = factor(
-    case_when(met_burden == 0 ~ "0",
-              met_burden == 1 ~ "1",
-              met_burden == 2 ~ "2",
-              met_burden == 3 ~ "3",
-              met_burden == 4 ~ "4",
-              met_burden >= 5 ~ "5+"))) |>
-  select(burden_group, all_of(cat_vars)) |>
-  mutate(male = case_when(
-    male == 0 ~ "Female",
-    male == 1 ~ "Male"
-  )) |>
-  mutate(across(all_of(cat_vars))) |>
-  pivot_longer(all_of(cat_vars), names_to = "predictor", values_to = "level") |>
-  count(predictor, level, burden_group) |>
-  group_by(predictor, level) |>
-  mutate(prop = n / sum(n)) |>
-  ungroup()
-
-ggplot(plot_data, aes(level, prop, fill = burden_group)) +
-  geom_col() +
-  facet_wrap(~ predictor, scales = "free_x", nrow=1, labeller=labeller(predictor=pred_labels_cat)) +
-  labs(x = "Predictor Variable Values", y = "Proportion of patients", 
-       title = "Proportion of patients vs Metastatic Burden", fill = "Number of Metastatic sites") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1))
-
-# 6. categorical predictor variables vs metastatic status 
-plot_data <- cohort_data |>
-  select(any_dist_met, all_of(cat_vars)) |>
-  mutate(male = case_when(
-    male == 0 ~ "Female",
-    male == 1 ~ "Male"
-  )) |>
-  pivot_longer(all_of(cat_vars), names_to = "predictor", values_to = "level") |>
-  group_by(predictor, level) |>
-  summarise(prop = mean(any_dist_met)) |>
-  ungroup()
-
-ggplot(plot_data, aes(level, prop)) +
-  geom_col() +
-  facet_wrap(~ predictor, scales = "free_x", nrow = 1,
-             labeller = labeller(predictor = pred_labels_cat)) +
-  labs(x = "Predictor Variable Values", y = "Proportion with metastasis",
-       title = "Proportion of patients per Metastatic Status") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1))
