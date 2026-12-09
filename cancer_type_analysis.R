@@ -604,7 +604,7 @@ if (nrow(all_shap) > 0) {
     labs(title = "C16. What drives each model? Every prediction target in one view",
          subtitle = "Percent of each XGBoost model's total mean |SHAP| (test set). Columns add up to 100%.\nCancer type usually dominates; genomic rows (TMB, FGA, MSI) show where biology adds information.",
          x = NULL, y = NULL) +
-    theme(axis.text.x = element_text(angle = 50, hjust = 0), panel.grid = element_blank(),
+    theme(axis.text.x = element_text(angle = 50, hjust = 0, vjust = 0), panel.grid = element_blank(),
           legend.position = "right")
   save_fig(p, "C16_predictor_importance_all_models", 15, 6.5)
 }
